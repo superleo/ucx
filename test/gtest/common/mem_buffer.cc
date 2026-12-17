@@ -696,7 +696,18 @@ void *mem_buffer::allocate(size_t size, ucs_memory_type_t mem_type,
 #endif
 #if HAVE_MUSA
     case UCS_MEMORY_TYPE_MUSA:
-        MUSA_CALL(musaMalloc(&ptr, size));
+        if (mode == alloc_mode::ASYNC) {
+#if HAVE_MUSA_MEM_POOL_ALLOC
+            MUSA_CALL(musaMallocAsync(&ptr, size, 0));
+            MUSA_CALL(musaStreamSynchronize(0));
+#else
+            UCS_TEST_ABORT("asynchronous allocation for " +
+                           std::string(ucs_memory_type_names[mem_type]) +
+                           " memory type is not supported");
+#endif
+        } else {
+            MUSA_CALL(musaMalloc(&ptr, size));
+        }
         return ptr;
 #endif
 #if HAVE_ROCM
@@ -792,7 +803,19 @@ void mem_buffer::release(void *ptr, ucs_memory_type_t mem_type, alloc_mode mode)
 #endif
 #if HAVE_MUSA
         case UCS_MEMORY_TYPE_MUSA:
-            MUSA_CALL(musaFree(ptr));
+            if (mode == alloc_mode::ASYNC) {
+#if HAVE_MUSA_MEM_POOL_ALLOC
+                MUSA_CALL(musaStreamSynchronize(0));
+                MUSA_CALL(musaFreeAsync(ptr, 0));
+                MUSA_CALL(musaStreamSynchronize(0));
+#else
+                UCS_TEST_ABORT("asynchronous release for " +
+                               std::string(ucs_memory_type_names[mem_type]) +
+                               " memory type is not supported");
+#endif
+            } else {
+                MUSA_CALL(musaFree(ptr));
+            }
             break;
 #endif
 #if HAVE_ROCM

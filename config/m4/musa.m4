@@ -42,6 +42,55 @@ AC_DEFUN([UCX_CHECK_MUSA],[
                                       base);
                 muMemGetAddressRange(&base, &size, base);
             ]])], [musa_happy=yes])
+            AS_IF([test "x$musa_happy" = "xyes"], [
+                AC_LINK_IFELSE(
+                    [AC_LANG_PROGRAM(
+                        [[#include <stddef.h>
+                          #include <musa.h>
+                          #include <musa_runtime_api.h>]],
+                        [[void *address = 0;
+                          size_t size = 0;
+                          size_t pitch = 0;
+                          MUdeviceptr base = 0;
+                          musaMallocPitch(&address, &pitch, size, 1);
+                          muMemAlloc_v2(&base, size);
+                          muMemAllocPitch_v2(&base, &pitch, size, 1, 1);
+                          muMemAllocManaged(&base, size, 0);
+                          muMemFree_v2(base);
+                          return 0;]])],
+                    [AC_DEFINE([HAVE_MUSA_MEM_ALLOC_V2], [1],
+                               [MUSA _v2/pitch/managed allocation APIs are available])],
+                    [AC_MSG_NOTICE([MUSA _v2/pitch/managed allocation APIs not found; \
+the corresponding memory hooks will be skipped])])
+            ])
+            AS_IF([test "x$musa_happy" = "xyes"], [
+                AC_LINK_IFELSE(
+                    [AC_LANG_PROGRAM(
+                        [[#include <stddef.h>
+                          #include <musa.h>
+                          #include <musa_runtime_api.h>]],
+                        [[void *address = 0;
+                          size_t size = 0;
+                          musaStream_t runtime_stream = 0;
+                          musaMemPool_t runtime_pool = 0;
+                          MUstream driver_stream = 0;
+                          MUmemoryPool driver_pool = 0;
+                          MUdeviceptr base = 0;
+                          musaMallocAsync(&address, size, runtime_stream);
+                          musaMallocFromPoolAsync(&address, size,
+                                                  runtime_pool,
+                                                  runtime_stream);
+                          musaFreeAsync(address, runtime_stream);
+                          muMemAllocAsync(&base, size, driver_stream);
+                          muMemAllocFromPoolAsync(&base, size, driver_pool,
+                                                  driver_stream);
+                          muMemFreeAsync(base, driver_stream);
+                          return 0;]])],
+                    [AC_DEFINE([HAVE_MUSA_MEM_POOL_ALLOC], [1],
+                               [MUSA async/pool allocation APIs are available])],
+                    [AC_MSG_NOTICE([MUSA async/pool allocation APIs not found; \
+the corresponding memory hooks will be skipped])])
+            ])
             LIBS="$save_LIBS"
             CPPFLAGS="$save_CPPFLAGS"
             LDFLAGS="$save_LDFLAGS"

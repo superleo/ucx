@@ -11,6 +11,7 @@
 #include "musa_base.h"
 
 #include <ucs/debug/log.h>
+#include <ucs/memory/memtype_cache.h>
 #include <ucs/sys/string.h>
 #include <ucs/type/init_once.h>
 
@@ -358,6 +359,8 @@ uct_musa_base_mem_query(const void *address, size_t length,
         mem_attr_p->mem_flags = UCS_MEM_FLAG_REGISTRABLE;
     }
 
+    ucs_memtype_cache_update(info.base_address, info.alloc_length, mem_type,
+                             sys_dev, UCS_MEM_FLAG_REGISTRABLE);
     return UCS_OK;
 }
 

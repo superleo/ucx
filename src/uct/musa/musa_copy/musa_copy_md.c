@@ -14,6 +14,7 @@
 
 #include <ucs/debug/log.h>
 #include <ucs/debug/memtrack_int.h>
+#include <ucs/memory/memtype_cache.h>
 #include <ucs/type/class.h>
 #include <ucs/sys/stubs.h>
 
@@ -80,6 +81,7 @@ uct_musa_copy_md_open(uct_component_h component, const char *md_name,
 
     md->super.ops       = &uct_musa_copy_md_ops;
     md->super.component = component;
+    ucs_memtype_cache_global_create();
     *md_p               = &md->super;
     return UCS_OK;
 }
