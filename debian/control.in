@@ -53,6 +53,16 @@ Description: Unified Communication X - CUDA support
  of GPU-Direct technology for direct data transfer between GPU and RDMA
  devices.
 
+Package: ucx-musa
+Section: libs
+Depends: ${misc:Depends}, ${shlibs:Depends}, ucx (= ${binary:Version})
+Architecture: any
+Build-Profiles: <musa>
+Description: Unified Communication X - MUSA support
+ Provides Moore Threads MUSA memory detection, allocation hooks and the
+ musa_copy transport for UCX. The MUSA runtime and driver libraries must
+ be available on the target system.
+
 Package: ucx-gdrcopy
 Section: libs
 Depends: ${misc:Depends}, ${shlibs:Depends}
