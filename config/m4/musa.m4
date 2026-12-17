@@ -45,9 +45,13 @@ AC_DEFUN([UCX_CHECK_MUSA],[
                                       base);
                 muMemGetAddressRange(&base, &size, base);
                 muCtxGetCurrent(&context);
+                muCtxPushCurrent(context);
+                muCtxPopCurrent(&context);
                 muMemHostRegister(0, size, MU_MEMHOSTREGISTER_PORTABLE);
                 muMemHostUnregister(0);
                 musaStreamCreateWithFlags(&stream, musaStreamNonBlocking);
+                muStreamGetCtx((MUstream)stream, &context);
+                muStreamSynchronize((MUstream)stream);
                 musaMemcpyAsync(0, 0, size, musaMemcpyDeviceToDevice, stream);
                 musaEventCreateWithFlags(&event, musaEventDisableTiming);
                 musaEventRecord(event, stream);

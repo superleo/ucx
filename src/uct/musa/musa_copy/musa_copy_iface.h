@@ -43,6 +43,7 @@ uct_musa_copy_queue_kind(ucs_memory_type_t mem_type)
 typedef struct {
     ucs_queue_elem_t      queue;
     musaStream_t          stream;
+    MUcontext             context;
     ucs_queue_head_t      event_queue;
 } uct_musa_copy_queue_desc_t;
 

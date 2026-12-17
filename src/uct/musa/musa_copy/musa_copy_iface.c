@@ -261,12 +261,8 @@ uct_musa_copy_complete_event(uct_musa_copy_event_desc_t *event_desc,
     }
 }
 
-/* muEventQuery() only queries the event state and does not submit MUSA
- * work, so it does not require the event's device to be the current device.
- * Poll events directly without switching the current device away from the
- * application's setting. Completed events are staged until all event queues
- * have been traversed, so completion callbacks cannot invalidate the active
- * queue iterators through recursive progress. */
+/* Progress can run on a thread with no current context. Bind the stream's
+ * context for the whole queue and restore the caller's stack before dispatch. */
 static unsigned
 uct_musa_copy_poll_device(uct_musa_copy_device_rsc_t *device_rsc,
                           unsigned max_events, ucs_queue_head_t *completed)
@@ -275,30 +271,60 @@ uct_musa_copy_poll_device(uct_musa_copy_device_rsc_t *device_rsc,
     uct_musa_copy_queue_desc_t *queue_desc;
     ucs_queue_iter_t queue_iter;
     ucs_queue_iter_t event_iter;
+    MUcontext current, popped;
     MUresult result;
     unsigned count = 0;
 
+    result = muCtxGetCurrent(&current);
+    if (ucs_unlikely(result != MUSA_SUCCESS)) {
+        ucs_error("muCtxGetCurrent failed: 0x%x", result);
+        return 0;
+    }
+
     ucs_queue_for_each_safe(queue_desc, queue_iter,
                             &device_rsc->active_queue, queue) {
+        if (count >= max_events) {
+            break;
+        }
+
+        if (current != queue_desc->context) {
+            result = muCtxPushCurrent(queue_desc->context);
+            if (ucs_unlikely(result != MUSA_SUCCESS)) {
+                ucs_error("muCtxPushCurrent failed: 0x%x", result);
+                continue;
+            }
+        }
+
         ucs_queue_for_each_safe(event_desc, event_iter,
                                 &queue_desc->event_queue, queue) {
-            if (count >= max_events) {
-                return count;
-            }
-
             result = muEventQuery((MUevent)event_desc->event);
             if (result == MUSA_ERROR_NOT_READY) {
                 break;
             }
 
+            if (ucs_unlikely(result != MUSA_SUCCESS)) {
+                /* A failed query does not imply that DMA has stopped. */
+                ucs_error("muEventQuery failed: 0x%x", result);
+                if (muStreamSynchronize((MUstream)queue_desc->stream) !=
+                    MUSA_SUCCESS) {
+                    ucs_fatal("failed to drain MUSA stream after query failure");
+                }
+            }
+
             ucs_queue_del_iter(&queue_desc->event_queue, event_iter);
             event_desc->status = (result == MUSA_SUCCESS) ? UCS_OK :
                                                            UCS_ERR_IO_ERROR;
-            if (event_desc->status != UCS_OK) {
-                ucs_error("muEventQuery failed: 0x%x", result);
-            }
             ucs_queue_push(completed, &event_desc->queue);
-            ++count;
+            if (++count >= max_events) {
+                break;
+            }
+        }
+
+        if (current != queue_desc->context) {
+            result = muCtxPopCurrent(&popped);
+            if (ucs_unlikely(result != MUSA_SUCCESS)) {
+                ucs_fatal("muCtxPopCurrent failed: 0x%x", result);
+            }
         }
 
         if (ucs_queue_is_empty(&queue_desc->event_queue)) {

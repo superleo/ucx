@@ -209,9 +209,23 @@ uct_musa_copy_ep_zcopy(uct_ep_h tl_ep, const uct_iov_t *iov, size_t iovcnt,
     queue_desc = &device_rsc->queue_desc
                  [uct_musa_copy_queue_kind(src_mem_type)]
                  [uct_musa_copy_queue_kind(dst_mem_type)];
-    status = uct_musa_copy_iface_get_stream(device_rsc, &queue_desc->stream);
-    if (status != UCS_OK) {
-        return status;
+    if (ucs_unlikely(queue_desc->context == NULL)) {
+        MUcontext context;
+        MUresult result;
+
+        status = uct_musa_copy_iface_get_stream(device_rsc,
+                                                &queue_desc->stream);
+        if (status != UCS_OK) {
+            return status;
+        }
+
+        result = muStreamGetCtx((MUstream)queue_desc->stream, &context);
+        if (result != MUSA_SUCCESS) {
+            ucs_error("muStreamGetCtx failed: 0x%x", result);
+            return UCS_ERR_IO_ERROR;
+        }
+
+        queue_desc->context = context;
     }
 
     status = uct_musa_copy_iface_get_event(device_rsc, &event_desc);

@@ -6,15 +6,18 @@
 
 #include "test_p2p_rma.h"
 
+#include <musa.h>
 #include <musa_runtime_api.h>
+#include <thread>
 
 class test_musa_copy : public uct_p2p_rma_test {
 public:
     struct flush_completion {
         uct_completion_t uct;
         unsigned         calls;
+        MUcontext        context;
 
-        flush_completion() : calls(0)
+        flush_completion() : calls(0), context(nullptr)
         {
             uct.func   = complete;
             uct.count  = 1;
@@ -25,6 +28,7 @@ public:
         {
             flush_completion *self = ucs_container_of(
                     comp, flush_completion, uct);
+            EXPECT_EQ(MUSA_SUCCESS, muCtxGetCurrent(&self->context));
             ++self->calls;
         }
     };
@@ -174,6 +178,51 @@ UCS_TEST_SKIP_COND_P(test_musa_copy, flush_completion_multiple_streams,
     EXPECT_EQ(UCS_OK, completion.uct.status);
     device_dst.pattern_check(SEED1);
     host_dst.pattern_check(SEED3);
+}
+
+UCS_TEST_SKIP_COND_P(test_musa_copy, progress_without_context,
+                     !check_caps(UCT_IFACE_FLAG_PUT_ZCOPY),
+                     "MUSA_COPY_MAX_POLL=1")
+{
+    constexpr size_t length = 64 * 1024;
+    mapped_buffer src(length, SEED1, sender(), 0, UCS_MEMORY_TYPE_MUSA);
+    mapped_buffer host(length, SEED2, receiver(), 0, UCS_MEMORY_TYPE_HOST);
+    mapped_buffer device(length, SEED3, receiver(), 0, UCS_MEMORY_TYPE_MUSA);
+    uct_iov_t iov = {src.ptr(), length, src.memh(), 0, 1};
+    flush_completion dh, dd, flush_comp;
+    ucs::handle<entity*> flush_guard(&sender(), [](entity *e) { e->flush(); });
+
+    ASSERT_EQ(UCS_INPROGRESS,
+              uct_ep_put_zcopy(sender_ep(), &iov, 1, host.addr(), host.rkey(),
+                               &dh.uct));
+    ASSERT_EQ(UCS_INPROGRESS,
+              uct_ep_put_zcopy(sender_ep(), &iov, 1, device.addr(),
+                               device.rkey(), &dd.uct));
+    ASSERT_EQ(UCS_INPROGRESS,
+              uct_iface_flush(sender().iface(), 0, &flush_comp.uct));
+
+    /* Exhaust the poll budget on a fresh thread between completions. */
+    std::thread([&]() {
+        const auto deadline = ucs::get_deadline();
+        MUcontext context;
+
+        ASSERT_EQ(MUSA_SUCCESS, muCtxGetCurrent(&context));
+        ASSERT_EQ(nullptr, context);
+        while ((flush_comp.calls == 0) && (ucs_get_time() < deadline)) {
+            ASSERT_LE(uct_iface_progress(sender().iface()), 1u);
+            ASSERT_EQ(MUSA_SUCCESS, muCtxGetCurrent(&context));
+            ASSERT_EQ(nullptr, context);
+        }
+    }).join();
+
+    for (auto *comp : {&dh, &dd, &flush_comp}) {
+        EXPECT_EQ(1u, comp->calls);
+        EXPECT_EQ(UCS_OK, comp->uct.status);
+        EXPECT_EQ(nullptr, comp->context);
+    }
+    ASSERT_EQ(1u, flush_comp.calls);
+    host.pattern_check(SEED1);
+    device.pattern_check(SEED1);
 }
 
 UCS_TEST_SKIP_COND_P(test_musa_copy, close_with_pending_flush,
