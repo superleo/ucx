@@ -700,6 +700,15 @@ uct_musa_base_memcpy(void *dst, const void *src, size_t length,
 }
 
 static ucs_status_t
+uct_musa_base_memcpy_async(void *dst, const void *src, size_t length,
+                           enum musaMemcpyKind kind, musaStream_t stream)
+{
+    return uct_musa_base_status(musaMemcpyAsync(dst, src, length, kind,
+                                                stream),
+                                UCS_LOG_LEVEL_ERROR, "musaMemcpyAsync");
+}
+
+static ucs_status_t
 uct_musa_base_copy_with_info(const void *src, void *dst, size_t length,
                              const uct_musa_pointer_info_t *src_info,
                              const uct_musa_pointer_info_t *dst_info,
@@ -733,5 +742,20 @@ ucs_status_t uct_musa_base_copy(const void *src, void *dst, size_t length,
 
     return uct_musa_base_copy_with_info(src, dst, length, src_info,
                                         dst_info, uct_musa_base_memcpy,
+                                        stream);
+}
+
+ucs_status_t
+uct_musa_base_copy_async(const void *src, void *dst, size_t length,
+                         musaStream_t stream,
+                         const uct_musa_pointer_info_t *src_info,
+                         const uct_musa_pointer_info_t *dst_info)
+{
+    if (length == 0) {
+        return UCS_OK;
+    }
+
+    return uct_musa_base_copy_with_info(src, dst, length, src_info,
+                                        dst_info, uct_musa_base_memcpy_async,
                                         stream);
 }

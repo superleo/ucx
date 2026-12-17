@@ -35,6 +35,7 @@ AC_DEFUN([UCX_CHECK_MUSA],[
                 MUdeviceptr base = 0;
                 MUcontext context = 0;
                 musaStream_t stream = 0;
+                musaEvent_t event = 0;
                 size_t size = 0;
                 musaGetDeviceCount(&device);
                 musaDeviceGetPCIBusId(bdf, sizeof(bdf), device);
@@ -48,6 +49,10 @@ AC_DEFUN([UCX_CHECK_MUSA],[
                 muMemHostUnregister(0);
                 musaStreamCreateWithFlags(&stream, musaStreamNonBlocking);
                 musaMemcpyAsync(0, 0, size, musaMemcpyDeviceToDevice, stream);
+                musaEventCreateWithFlags(&event, musaEventDisableTiming);
+                musaEventRecord(event, stream);
+                muEventQuery((MUevent)event);
+                musaEventDestroy(event);
                 musaStreamSynchronize(stream);
                 musaStreamDestroy(stream);
             ]])], [musa_happy=yes])

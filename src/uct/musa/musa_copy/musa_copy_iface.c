@@ -27,6 +27,14 @@ static ucs_config_field_t uct_musa_copy_iface_config_table[] = {
     {"", "", NULL, ucs_offsetof(uct_musa_copy_iface_config_t, super),
      UCS_CONFIG_TYPE_TABLE(uct_iface_config_table)},
 
+    {"MAX_POLL", "16", "Max number of event completions to poll",
+     ucs_offsetof(uct_musa_copy_iface_config_t, max_poll),
+     UCS_CONFIG_TYPE_UINT},
+
+    {"MAX_EVENTS", "inf", "Max number of MUSA events",
+     ucs_offsetof(uct_musa_copy_iface_config_t, max_events),
+     UCS_CONFIG_TYPE_UINT},
+
     {"LAT", "8us", "Latency",
      ucs_offsetof(uct_musa_copy_iface_config_t, latency), UCS_CONFIG_TYPE_TIME},
 
@@ -36,6 +44,73 @@ static ucs_config_field_t uct_musa_copy_iface_config_table[] = {
 
     {NULL}
 };
+
+static void
+uct_musa_copy_event_desc_init(ucs_mpool_t *mp, void *obj, void *chunk)
+{
+    uct_musa_copy_event_desc_t *event_desc = obj;
+
+    event_desc->event  = NULL;
+    event_desc->comp   = NULL;
+    event_desc->flush  = NULL;
+    event_desc->status = UCS_OK;
+}
+
+static void
+uct_musa_copy_event_desc_cleanup(ucs_mpool_t *mp, void *obj)
+{
+    uct_musa_copy_device_rsc_t *device_rsc =
+            ucs_container_of(mp, uct_musa_copy_device_rsc_t, event_mp);
+    uct_musa_copy_event_desc_t *event_desc = obj;
+    char op[64];
+    int current_device = -1;
+    int have_current_device;
+    int restore_device;
+
+    if (event_desc->event == NULL) {
+        return;
+    }
+
+    have_current_device =
+            (uct_musa_base_get_current_device(&current_device) == UCS_OK);
+    restore_device = uct_musa_base_need_device_switch(have_current_device,
+                                                      current_device,
+                                                      device_rsc->device);
+    if (restore_device) {
+        ucs_snprintf_safe(op, sizeof(op), "musaSetDevice(device=%d)",
+                          device_rsc->device);
+        if (uct_musa_base_status(musaSetDevice(device_rsc->device),
+                                 UCS_LOG_LEVEL_WARN, op) != UCS_OK) {
+            /* Event destruction does not depend on the current device, so
+             * keep going and release the event instead of leaking it. */
+            restore_device = 0;
+        }
+    }
+
+    ucs_snprintf_safe(op, sizeof(op), "musaEventDestroy(device=%d)",
+                      device_rsc->device);
+    uct_musa_base_status(musaEventDestroy(event_desc->event),
+                         UCS_LOG_LEVEL_WARN, op);
+
+    if (restore_device) {
+        uct_musa_base_restore_device(current_device, have_current_device);
+    }
+}
+
+static ucs_mpool_ops_t uct_musa_copy_event_desc_mpool_ops = {
+    .chunk_alloc   = ucs_mpool_chunk_malloc,
+    .chunk_release = ucs_mpool_chunk_free,
+    .obj_init      = uct_musa_copy_event_desc_init,
+    .obj_cleanup   = uct_musa_copy_event_desc_cleanup,
+    .obj_str       = NULL
+};
+
+static void
+uct_musa_copy_queue_desc_init(uct_musa_copy_queue_desc_t *queue_desc)
+{
+    queue_desc->stream = NULL;
+    ucs_queue_head_init(&queue_desc->event_queue);
+}
 
 uct_musa_copy_device_rsc_t *
 uct_musa_copy_iface_get_device_rsc(uct_musa_copy_iface_t *iface, int device)
@@ -79,6 +154,287 @@ uct_musa_copy_iface_get_stream(uct_musa_copy_device_rsc_t *device_rsc,
         uct_musa_base_restore_device(current_device, have_current_device);
     }
     return status;
+}
+
+ucs_status_t
+uct_musa_copy_iface_get_event(uct_musa_copy_device_rsc_t *device_rsc,
+                              uct_musa_copy_event_desc_t **event_desc_p)
+{
+    uct_musa_copy_event_desc_t *event_desc;
+    ucs_status_t status;
+    int current_device = -1;
+    int have_current_device;
+    int switched_device;
+
+    event_desc = ucs_mpool_get(&device_rsc->event_mp);
+    if (event_desc == NULL) {
+        return UCS_ERR_NO_MEMORY;
+    }
+
+    if (event_desc->event != NULL) {
+        *event_desc_p = event_desc;
+        return UCS_OK;
+    }
+
+    have_current_device =
+            (uct_musa_base_get_current_device(&current_device) == UCS_OK);
+    switched_device = uct_musa_base_need_device_switch(have_current_device,
+                                                       current_device,
+                                                       device_rsc->device);
+    if (switched_device) {
+        status = uct_musa_base_set_device(device_rsc->device);
+        if (status != UCS_OK) {
+            goto err_put;
+        }
+    }
+
+    status = uct_musa_base_status(
+            musaEventCreateWithFlags(&event_desc->event,
+                                     musaEventDisableTiming),
+            UCS_LOG_LEVEL_ERROR, "musaEventCreateWithFlags");
+    if (switched_device) {
+        uct_musa_base_restore_device(current_device, have_current_device);
+    }
+    if (status != UCS_OK) {
+        goto err_put;
+    }
+
+    *event_desc_p = event_desc;
+    return UCS_OK;
+
+err_put:
+    ucs_mpool_put(event_desc);
+    return status;
+}
+
+ucs_status_t
+uct_musa_copy_iface_post_event(uct_musa_copy_device_rsc_t *device_rsc,
+                               uct_musa_copy_queue_desc_t *queue_desc,
+                               uct_musa_copy_event_desc_t *event_desc,
+                               uct_completion_t *comp,
+                               uct_musa_copy_flush_desc_t *flush)
+{
+    ucs_status_t status;
+
+    /* The caller owns a descriptor and has selected the stream's device. */
+    status = uct_musa_base_status(
+            musaEventRecord(event_desc->event, queue_desc->stream),
+            UCS_LOG_LEVEL_ERROR, "musaEventRecord");
+    if (status != UCS_OK) {
+        ucs_mpool_put(event_desc);
+        return status;
+    }
+
+    if (ucs_queue_is_empty(&queue_desc->event_queue)) {
+        ucs_queue_push(&device_rsc->active_queue, &queue_desc->queue);
+    }
+
+    event_desc->comp  = comp;
+    event_desc->flush = flush;
+    ucs_queue_push(&queue_desc->event_queue, &event_desc->queue);
+    return UCS_INPROGRESS;
+}
+
+static void
+uct_musa_copy_complete_event(uct_musa_copy_event_desc_t *event_desc,
+                             ucs_status_t status)
+{
+    uct_musa_copy_flush_desc_t *flush;
+
+    flush = event_desc->flush;
+    if (flush == NULL) {
+        if (event_desc->comp != NULL) {
+            uct_invoke_completion(event_desc->comp, status);
+        }
+        return;
+    }
+
+    if (status != UCS_OK) {
+        flush->status = status;
+    }
+
+    if (--flush->count == 0) {
+        if (flush->comp != NULL) {
+            uct_invoke_completion(flush->comp, flush->status);
+        }
+        ucs_free(flush);
+    }
+}
+
+/* muEventQuery() only queries the event state and does not submit MUSA
+ * work, so it does not require the event's device to be the current device.
+ * Poll events directly without switching the current device away from the
+ * application's setting. Completed events are staged until all event queues
+ * have been traversed, so completion callbacks cannot invalidate the active
+ * queue iterators through recursive progress. */
+static unsigned
+uct_musa_copy_poll_device(uct_musa_copy_device_rsc_t *device_rsc,
+                          unsigned max_events, ucs_queue_head_t *completed)
+{
+    uct_musa_copy_event_desc_t *event_desc;
+    uct_musa_copy_queue_desc_t *queue_desc;
+    ucs_queue_iter_t queue_iter;
+    ucs_queue_iter_t event_iter;
+    MUresult result;
+    unsigned count = 0;
+
+    ucs_queue_for_each_safe(queue_desc, queue_iter,
+                            &device_rsc->active_queue, queue) {
+        ucs_queue_for_each_safe(event_desc, event_iter,
+                                &queue_desc->event_queue, queue) {
+            if (count >= max_events) {
+                return count;
+            }
+
+            result = muEventQuery((MUevent)event_desc->event);
+            if (result == MUSA_ERROR_NOT_READY) {
+                break;
+            }
+
+            ucs_queue_del_iter(&queue_desc->event_queue, event_iter);
+            event_desc->status = (result == MUSA_SUCCESS) ? UCS_OK :
+                                                           UCS_ERR_IO_ERROR;
+            if (event_desc->status != UCS_OK) {
+                ucs_error("muEventQuery failed: 0x%x", result);
+            }
+            ucs_queue_push(completed, &event_desc->queue);
+            ++count;
+        }
+
+        if (ucs_queue_is_empty(&queue_desc->event_queue)) {
+            ucs_queue_del_iter(&device_rsc->active_queue, queue_iter);
+        }
+    }
+
+    return count;
+}
+
+/* Dispatch completions after event queue traversal. This preserves the
+ * reentrancy safety of the queue iteration while the application device is
+ * left untouched by progress. */
+static void
+uct_musa_copy_dispatch_completed(ucs_queue_head_t *completed)
+{
+    uct_musa_copy_event_desc_t *event_desc;
+
+    while (!ucs_queue_is_empty(completed)) {
+        event_desc = ucs_queue_pull_elem_non_empty(completed,
+                                                   uct_musa_copy_event_desc_t,
+                                                   queue);
+        uct_musa_copy_complete_event(event_desc, event_desc->status);
+        ucs_mpool_put(event_desc);
+    }
+}
+
+unsigned uct_musa_copy_iface_progress(uct_iface_h tl_iface)
+{
+    uct_musa_copy_iface_t *iface = ucs_derived_of(tl_iface,
+                                                  uct_musa_copy_iface_t);
+    ucs_queue_head_t completed;
+    uct_musa_copy_device_rsc_t *device_rsc;
+    unsigned count = 0;
+    unsigned i;
+
+    ucs_queue_head_init(&completed);
+
+    for (i = 0; i < iface->num_devices; ++i) {
+        device_rsc = &iface->device_rscs[i];
+        if (ucs_queue_is_empty(&device_rsc->active_queue)) {
+            continue;
+        }
+
+        count += uct_musa_copy_poll_device(device_rsc,
+                                           iface->config.max_poll - count,
+                                           &completed);
+        if (count >= iface->config.max_poll) {
+            break;
+        }
+    }
+
+    uct_musa_copy_dispatch_completed(&completed);
+
+    return count;
+}
+
+ucs_status_t
+uct_musa_copy_iface_flush(uct_iface_h tl_iface, unsigned flags,
+                          uct_completion_t *comp)
+{
+    uct_musa_copy_iface_t *iface = ucs_derived_of(tl_iface,
+                                                  uct_musa_copy_iface_t);
+    uct_musa_copy_device_rsc_t *device_rsc;
+    uct_musa_copy_queue_desc_t *queue_desc;
+    uct_musa_copy_event_desc_t *event_desc;
+    uct_musa_copy_flush_desc_t *flush;
+    ucs_queue_iter_t queue_iter;
+    ucs_status_t status;
+    unsigned i;
+    int current_device = -1;
+    int have_current_device;
+    int switched_device;
+
+    for (i = 0; i < iface->num_devices; ++i) {
+        if (!ucs_queue_is_empty(&iface->device_rscs[i].active_queue)) {
+            break;
+        }
+    }
+    if (i == iface->num_devices) {
+        UCT_TL_IFACE_STAT_FLUSH(&iface->super);
+        return UCS_OK;
+    }
+
+    if (comp == NULL) {
+        UCT_TL_IFACE_STAT_FLUSH_WAIT(&iface->super);
+        return UCS_INPROGRESS;
+    }
+
+    flush = ucs_malloc(sizeof(*flush), "musa_copy_flush");
+    if (flush == NULL) {
+        return UCS_ERR_NO_MEMORY;
+    }
+
+    flush->count  = 0;
+    flush->comp   = comp;
+    flush->status = UCS_OK;
+
+    for (i = 0; i < iface->num_devices; ++i) {
+        device_rsc = &iface->device_rscs[i];
+        ucs_queue_for_each_safe(queue_desc, queue_iter,
+                                &device_rsc->active_queue, queue) {
+            status = uct_musa_copy_iface_get_event(device_rsc, &event_desc);
+            if (status == UCS_OK) {
+                have_current_device = (uct_musa_base_get_current_device(
+                                               &current_device) == UCS_OK);
+                switched_device    = uct_musa_base_need_device_switch(
+                        have_current_device, current_device,
+                        device_rsc->device);
+                if (switched_device) {
+                    status = uct_musa_base_set_device(device_rsc->device);
+                }
+                if (status == UCS_OK) {
+                    status = uct_musa_copy_iface_post_event(
+                            device_rsc, queue_desc, event_desc, NULL, flush);
+                } else {
+                    ucs_mpool_put(event_desc);
+                }
+                if (switched_device) {
+                    uct_musa_base_restore_device(current_device,
+                                                 have_current_device);
+                }
+            }
+            if (status != UCS_INPROGRESS) {
+                flush->comp = NULL;
+                if (flush->count == 0) {
+                    ucs_free(flush);
+                }
+                return status;
+            }
+            ++flush->count;
+        }
+    }
+
+    UCT_TL_IFACE_STAT_FLUSH_WAIT(&iface->super);
+    return UCS_INPROGRESS;
 }
 
 static ucs_status_t
@@ -200,16 +556,15 @@ static uct_iface_ops_t uct_musa_copy_iface_ops = {
                                 ucs_empty_function_return_busy,
     .ep_pending_purge         = (uct_ep_pending_purge_func_t)
                                 ucs_empty_function,
-    .ep_flush                 = uct_base_ep_flush,
+    .ep_flush                 = uct_musa_copy_ep_flush,
     .ep_fence                 = uct_base_ep_fence,
     .ep_create                = UCS_CLASS_NEW_FUNC_NAME(uct_musa_copy_ep_t),
     .ep_destroy               = UCS_CLASS_DELETE_FUNC_NAME(uct_musa_copy_ep_t),
-    .iface_flush              = uct_base_iface_flush,
+    .iface_flush              = uct_musa_copy_iface_flush,
     .iface_fence              = uct_base_iface_fence,
     .iface_progress_enable    = uct_base_iface_progress_enable,
     .iface_progress_disable   = uct_base_iface_progress_disable,
-    .iface_progress           = (uct_iface_progress_func_t)
-                                ucs_empty_function_return_zero,
+    .iface_progress           = uct_musa_copy_iface_progress,
     .iface_close              = UCS_CLASS_DELETE_FUNC_NAME(
                                     uct_musa_copy_iface_t),
     .iface_query              = uct_musa_copy_iface_query,
@@ -253,6 +608,9 @@ static UCS_CLASS_INIT_FUNC(uct_musa_copy_iface_t, uct_md_h md,
     long device;
     unsigned device_count;
     unsigned i;
+    unsigned j;
+    unsigned k;
+    ucs_mpool_params_t mp_params;
     ucs_status_t status;
 
     UCS_CLASS_CALL_SUPER_INIT(uct_base_iface_t, &uct_musa_copy_iface_ops,
@@ -290,21 +648,55 @@ static UCS_CLASS_INIT_FUNC(uct_musa_copy_iface_t, uct_md_h md,
         return UCS_ERR_NO_MEMORY;
     }
 
+    self->config.max_poll   = config->max_poll;
+    self->config.max_events = config->max_events;
     self->config.latency    = config->latency;
     self->config.bandwidth  = config->bandwidth;
 
     for (i = 0; i < device_count; ++i) {
-        self->device_rscs[i].device = i;
+        self->device_rscs[i].device       = i;
+        self->device_rscs[i].short_stream = NULL;
+        ucs_queue_head_init(&self->device_rscs[i].active_queue);
+        for (j = 0; j < UCT_MUSA_COPY_QUEUE_LAST; ++j) {
+            for (k = 0; k < UCT_MUSA_COPY_QUEUE_LAST; ++k) {
+                uct_musa_copy_queue_desc_init(
+                        &self->device_rscs[i].queue_desc[j][k]);
+            }
+        }
+
+        ucs_mpool_params_reset(&mp_params);
+        mp_params.elem_size       = sizeof(uct_musa_copy_event_desc_t);
+        mp_params.elems_per_chunk = ucs_min(128, config->max_events);
+        mp_params.max_elems       = config->max_events;
+        mp_params.ops             = &uct_musa_copy_event_desc_mpool_ops;
+        mp_params.name            = "musa_copy_event_descriptors";
+        status = ucs_mpool_init(&mp_params, &self->device_rscs[i].event_mp);
+        if (status != UCS_OK) {
+            goto err_cleanup_resources;
+        }
     }
 
     return UCS_OK;
+
+err_cleanup_resources:
+    while (i > 0) {
+        --i;
+        ucs_mpool_cleanup(&self->device_rscs[i].event_mp, 1);
+    }
+    ucs_free(self->device_rscs);
+    self->device_rscs = NULL;
+    return status;
 }
 
 static UCS_CLASS_CLEANUP_FUNC(uct_musa_copy_iface_t)
 {
     uct_musa_copy_device_rsc_t *device_rsc;
+    uct_musa_copy_queue_desc_t *queue_desc;
+    uct_musa_copy_event_desc_t *event_desc;
     char op[64];
     unsigned i;
+    unsigned j;
+    unsigned k;
     int current_device = -1;
     int have_current_device;
 
@@ -313,22 +705,67 @@ static UCS_CLASS_CLEANUP_FUNC(uct_musa_copy_iface_t)
 
     for (i = 0; i < self->num_devices; ++i) {
         device_rsc = &self->device_rscs[i];
-        if (device_rsc->short_stream == NULL) {
-            continue;
-        }
+
         have_current_device =
                 (uct_musa_base_get_current_device(&current_device) == UCS_OK);
         ucs_snprintf_safe(op, sizeof(op), "musaSetDevice(device=%d)",
                           device_rsc->device);
         if (uct_musa_base_status(musaSetDevice(device_rsc->device),
                                  UCS_LOG_LEVEL_WARN, op) != UCS_OK) {
+            if (!ucs_queue_is_empty(&device_rsc->active_queue)) {
+                ucs_fatal("cannot drain outstanding MUSA copies on device %d",
+                          device_rsc->device);
+            }
+
+            ucs_mpool_cleanup(&device_rsc->event_mp, 1);
             continue;
         }
 
-        ucs_snprintf_safe(op, sizeof(op), "musaStreamDestroy(device=%d)",
-                          device_rsc->device);
-        uct_musa_base_status(musaStreamDestroy(device_rsc->short_stream),
-                             UCS_LOG_LEVEL_WARN, op);
+        if (device_rsc->short_stream != NULL) {
+            ucs_snprintf_safe(op, sizeof(op), "musaStreamDestroy(device=%d)",
+                              device_rsc->device);
+            uct_musa_base_status(musaStreamDestroy(device_rsc->short_stream),
+                                 UCS_LOG_LEVEL_WARN, op);
+        }
+
+        for (j = 0; j < UCT_MUSA_COPY_QUEUE_LAST; ++j) {
+            for (k = 0; k < UCT_MUSA_COPY_QUEUE_LAST; ++k) {
+                queue_desc = &device_rsc->queue_desc[j][k];
+                if (queue_desc->stream == NULL) {
+                    continue;
+                }
+
+                if (uct_musa_base_status(
+                            musaStreamSynchronize(queue_desc->stream),
+                            UCS_LOG_LEVEL_WARN,
+                            "musaStreamSynchronize") != UCS_OK) {
+                    ucs_fatal("failed to drain MUSA stream during cleanup");
+                }
+
+                /* Retire internal references without dispatching user callbacks
+                 * from the iface destructor. DMA no longer owns the buffers. */
+                while (!ucs_queue_is_empty(&queue_desc->event_queue)) {
+                    event_desc = ucs_queue_pull_elem_non_empty(
+                            &queue_desc->event_queue,
+                            uct_musa_copy_event_desc_t, queue);
+                    event_desc->comp = NULL;
+                    if (event_desc->flush != NULL) {
+                        event_desc->flush->comp = NULL;
+                    }
+                    uct_musa_copy_complete_event(event_desc, UCS_ERR_CANCELED);
+                    ucs_mpool_put(event_desc);
+                }
+
+                ucs_snprintf_safe(op, sizeof(op),
+                                  "musaStreamDestroy(device=%d)",
+                                  device_rsc->device);
+                uct_musa_base_status(musaStreamDestroy(queue_desc->stream),
+                                     UCS_LOG_LEVEL_WARN, op);
+            }
+        }
+
+        ucs_queue_head_init(&device_rsc->active_queue);
+        ucs_mpool_cleanup(&device_rsc->event_mp, 1);
         uct_musa_base_restore_device(current_device, have_current_device);
     }
 

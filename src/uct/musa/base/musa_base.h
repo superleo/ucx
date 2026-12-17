@@ -95,6 +95,11 @@ ucs_status_t
 uct_musa_base_query_copy_pointer(const void *address, size_t length,
                                  uct_musa_pointer_info_t *info);
 
+ucs_status_t uct_musa_base_copy_async(const void *src, void *dst, size_t length,
+                                      musaStream_t stream,
+                                      const uct_musa_pointer_info_t *src_info,
+                                      const uct_musa_pointer_info_t *dst_info);
+
 END_C_DECLS
 
 #endif
