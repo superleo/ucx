@@ -12,7 +12,10 @@
 
 #include <ucs/debug/log.h>
 #include <ucs/memory/memtype_cache.h>
+#include <ucs/sys/ptr_arith.h>
+#include <ucs/sys/sock.h>
 #include <ucs/sys/string.h>
+#include <ucs/sys/sys.h>
 #include <ucs/type/init_once.h>
 
 #include <errno.h>
@@ -321,14 +324,123 @@ uct_musa_base_query_pointer(const void *address, size_t length,
     return UCS_OK;
 }
 
+int uct_musa_base_has_dmabuf(void)
+{
+#ifdef HAVE_MUSA_DMABUF
+    unsigned count;
+    unsigned i;
+    int supported;
+    MUresult result;
+
+    if (uct_musa_base_get_device_count(&count) != UCS_OK) {
+        return 0;
+    }
+
+    /* The MD covers every device, so advertise only a shared capability. */
+    for (i = 0; i < count; ++i) {
+        result = muDeviceGetAttribute(&supported,
+                                      MU_DEVICE_ATTRIBUTE_DMA_BUF_SUPPORTED, i);
+        if ((result != MUSA_SUCCESS) || !supported) {
+            return 0;
+        }
+    }
+
+    return count != 0;
+#else
+    return 0;
+#endif
+}
+
+static ucs_status_t
+uct_musa_base_export_dmabuf(const uct_musa_pointer_info_t *info,
+                            const void *address, size_t length, int *fd_p,
+                            size_t *offset_p)
+{
+#ifdef HAVE_MUSA_DMABUF
+    int current_device = -1;
+    int have_current_device;
+    int switched_device;
+    int fd;
+    ucs_status_t status;
+    MUresult result;
+    uintptr_t aligned_start;
+    uintptr_t aligned_end;
+    uintptr_t allocation_end;
+    size_t page_size;
+#endif
+
+    *fd_p     = UCT_DMABUF_FD_INVALID;
+    *offset_p = 0;
+
+#ifndef HAVE_MUSA_DMABUF
+    return UCS_ERR_UNSUPPORTED;
+#else
+    if (info->kind != UCT_MUSA_POINTER_DEVICE) {
+        return UCS_ERR_INVALID_ADDR;
+    }
+
+    /* The caller has already queried the pointer info, so only validate the
+     * requested range against the known allocation. */
+    if (!uct_musa_range_is_valid((uintptr_t)info->base_address,
+                                 info->alloc_length, (uintptr_t)address,
+                                 length)) {
+        ucs_debug("MUSA DMA-BUF range does not contain %p len %zu",
+                  address, length);
+        return UCS_ERR_INVALID_ADDR;
+    }
+
+    page_size      = ucs_get_page_size();
+    allocation_end = (uintptr_t)info->base_address + info->alloc_length;
+    if (allocation_end > (UINTPTR_MAX - (page_size - 1))) {
+        ucs_debug("MUSA DMA-BUF range overflows after page alignment");
+        return UCS_ERR_INVALID_ADDR;
+    }
+
+    aligned_start = ucs_align_down_pow2((uintptr_t)info->base_address,
+                                       page_size);
+    aligned_end   = ucs_align_up_pow2(allocation_end, page_size);
+
+    have_current_device =
+            (uct_musa_base_get_current_device(&current_device) == UCS_OK);
+    switched_device = uct_musa_base_need_device_switch(have_current_device,
+                                                       current_device,
+                                                       info->device);
+    if (switched_device) {
+        status = uct_musa_base_set_device(info->device);
+        if (status != UCS_OK) {
+            return status;
+        }
+    }
+
+    fd = UCT_DMABUF_FD_INVALID;
+    result = muMemGetHandleForAddressRange(
+            &fd, (MUdeviceptr)aligned_start, aligned_end - aligned_start,
+            MU_MEM_RANGE_HANDLE_TYPE_DMA_BUF_FD, 0);
+    if (switched_device) {
+        uct_musa_base_restore_device(current_device, have_current_device);
+    }
+    if (result != MUSA_SUCCESS) {
+        ucs_error("muMemGetHandleForAddressRange failed: 0x%x", result);
+        return UCS_ERR_IO_ERROR;
+    }
+
+    *fd_p = fd;
+    *offset_p = (uintptr_t)address - aligned_start;
+    return UCS_OK;
+#endif
+}
+
 ucs_status_t
-uct_musa_base_mem_query(const void *address, size_t length,
+uct_musa_base_mem_query(const void *address, size_t length, int have_dmabuf,
                         uct_md_mem_attr_v2_t *mem_attr_p)
 {
     uct_musa_pointer_info_t info;
     ucs_sys_device_t sys_dev;
     ucs_memory_type_t mem_type;
     ucs_status_t status;
+    int dmabuf_fd;
+    int have_dmabuf_fd;
+    size_t dmabuf_offset;
 
     status = uct_musa_base_query_pointer(address, length, &info);
     if (status != UCS_OK) {
@@ -357,6 +469,28 @@ uct_musa_base_mem_query(const void *address, size_t length,
     }
     if (mem_attr_p->field_mask & UCT_MD_MEM_ATTR_V2_FIELD_MEM_FLAGS) {
         mem_attr_p->mem_flags = UCS_MEM_FLAG_REGISTRABLE;
+    }
+
+    dmabuf_fd     = UCT_DMABUF_FD_INVALID;
+    dmabuf_offset = 0;
+    if (have_dmabuf &&
+        ((mem_attr_p->field_mask & UCT_MD_MEM_ATTR_V2_FIELD_DMABUF_FD) ||
+         (mem_attr_p->field_mask & UCT_MD_MEM_ATTR_V2_FIELD_DMABUF_OFFSET))) {
+        status = uct_musa_base_export_dmabuf(&info, address, length,
+                                             &dmabuf_fd, &dmabuf_offset);
+        if (status != UCS_OK) {
+            dmabuf_fd = UCT_DMABUF_FD_INVALID;
+        }
+    }
+
+    have_dmabuf_fd = dmabuf_fd != UCT_DMABUF_FD_INVALID;
+    if (mem_attr_p->field_mask & UCT_MD_MEM_ATTR_V2_FIELD_DMABUF_OFFSET) {
+        mem_attr_p->dmabuf_offset = have_dmabuf_fd ? dmabuf_offset : 0;
+    }
+    if (mem_attr_p->field_mask & UCT_MD_MEM_ATTR_V2_FIELD_DMABUF_FD) {
+        mem_attr_p->dmabuf_fd = dmabuf_fd;
+    } else if (have_dmabuf_fd) {
+        ucs_close_fd(&dmabuf_fd);
     }
 
     ucs_memtype_cache_update(info.base_address, info.alloc_length, mem_type,

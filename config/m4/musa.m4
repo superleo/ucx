@@ -33,6 +33,7 @@ AC_DEFUN([UCX_CHECK_MUSA],[
                 char bdf[32];
                 int device = 0;
                 MUdeviceptr base = 0;
+                MUcontext context = 0;
                 size_t size = 0;
                 musaGetDeviceCount(&device);
                 musaDeviceGetPCIBusId(bdf, sizeof(bdf), device);
@@ -41,6 +42,9 @@ AC_DEFUN([UCX_CHECK_MUSA],[
                 muPointerGetAttribute(&device, MU_POINTER_ATTRIBUTE_DEVICE_ORDINAL,
                                       base);
                 muMemGetAddressRange(&base, &size, base);
+                muCtxGetCurrent(&context);
+                muMemHostRegister(0, size, MU_MEMHOSTREGISTER_PORTABLE);
+                muMemHostUnregister(0);
             ]])], [musa_happy=yes])
             AS_IF([test "x$musa_happy" = "xyes"], [
                 AC_LINK_IFELSE(
@@ -90,6 +94,29 @@ the corresponding memory hooks will be skipped])])
                                [MUSA async/pool allocation APIs are available])],
                     [AC_MSG_NOTICE([MUSA async/pool allocation APIs not found; \
 the corresponding memory hooks will be skipped])])
+            ])
+            AS_IF([test "x$musa_happy" = "xyes"], [
+                AC_CHECK_DECLS(
+                    [MU_MEM_RANGE_HANDLE_TYPE_DMA_BUF_FD],
+                    [AC_LINK_IFELSE(
+                        [AC_LANG_PROGRAM(
+                            [[#include <musa.h>]],
+                            [[int fd = -1;
+                              int supported = 0;
+                              muDeviceGetAttribute(
+                                  &supported,
+                                  MU_DEVICE_ATTRIBUTE_DMA_BUF_SUPPORTED,
+                                  0);
+                              return (int)muMemGetHandleForAddressRange(
+                                  &fd, 0, 0,
+                                  MU_MEM_RANGE_HANDLE_TYPE_DMA_BUF_FD,
+                                  0);]])],
+                        [AC_DEFINE(
+                            [HAVE_MUSA_DMABUF], [1],
+                            [MUSA supports DMA-BUF export])],
+                        [])],
+                    [],
+                    [[#include <musa.h>]])
             ])
             LIBS="$save_LIBS"
             CPPFLAGS="$save_CPPFLAGS"

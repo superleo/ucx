@@ -46,7 +46,10 @@ uct_musa_base_query_md_resources(uct_component_h component,
 ucs_status_t uct_musa_base_query_pointer(const void *address, size_t length,
                                          uct_musa_pointer_info_t *info);
 
+int uct_musa_base_has_dmabuf(void);
+
 ucs_status_t uct_musa_base_mem_query(const void *address, size_t length,
+                                     int have_dmabuf,
                                      uct_md_mem_attr_v2_t *mem_attr_p);
 
 ucs_status_t uct_musa_base_detect_memory_type(uct_md_h md, const void *address,
