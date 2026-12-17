@@ -366,10 +366,12 @@ Summary: UCX MUSA GPU support
 Group: System Environment/Libraries
 
 %description musa
-Provides Moore Threads MUSA memory domain discovery for UCX.
+Provides Moore Threads MUSA memory detection, allocation hooks and the
+musa_copy transport for UCX.
 
 %files musa
 %{_libdir}/ucx/libuct_musa.so.*
+%{_libdir}/ucx/libucm_musa.so.*
 %endif
 
 %if %{with rocm}
