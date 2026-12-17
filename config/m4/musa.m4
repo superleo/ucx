@@ -21,15 +21,28 @@ AC_DEFUN([UCX_CHECK_MUSA],[
 
             save_CPPFLAGS="$CPPFLAGS"
             save_LDFLAGS="$LDFLAGS"
+            save_LIBS="$LIBS"
 
             CPPFLAGS="$MUSA_CPPFLAGS $CPPFLAGS"
             LDFLAGS="$MUSA_LDFLAGS $LDFLAGS"
-            AC_CHECK_HEADER([musa_runtime_api.h],
-                            [AC_CHECK_LIB([musart], [musaGetDeviceCount],
-                                          [AC_CHECK_LIB([musart],
-                                              [musaDeviceGetPCIBusId],
-                                              [musa_happy=yes])])])
-
+            LIBS="-lmusart -lmusa $LIBS"
+            AC_LINK_IFELSE([AC_LANG_PROGRAM([[
+                #include <musa.h>
+                #include <musa_runtime_api.h>
+            ]], [[
+                char bdf[32];
+                int device = 0;
+                MUdeviceptr base = 0;
+                size_t size = 0;
+                musaGetDeviceCount(&device);
+                musaDeviceGetPCIBusId(bdf, sizeof(bdf), device);
+                musaGetDevice(&device);
+                musaSetDevice(device);
+                muPointerGetAttribute(&device, MU_POINTER_ATTRIBUTE_DEVICE_ORDINAL,
+                                      base);
+                muMemGetAddressRange(&base, &size, base);
+            ]])], [musa_happy=yes])
+            LIBS="$save_LIBS"
             CPPFLAGS="$save_CPPFLAGS"
             LDFLAGS="$save_LDFLAGS"
 
@@ -37,12 +50,12 @@ AC_DEFUN([UCX_CHECK_MUSA],[
                 AC_DEFINE([HAVE_MUSA], [1], [Enable MUSA support])
                 AC_SUBST([MUSA_CPPFLAGS])
                 AC_SUBST([MUSA_LDFLAGS])
-                AC_SUBST([MUSA_LIBS], [-lmusart])
+                AC_SUBST([MUSA_LIBS], ["-lmusart -lmusa"])
             ], [
                 AS_IF([test "x$with_musa" != "xguess"], [
-                    AC_MSG_ERROR([MUSA support requested but MUSA runtime was not found])
+                    AC_MSG_ERROR([MUSA support requires runtime and driver libraries])
                 ], [
-                    AC_MSG_WARN([MUSA runtime not found])
+                    AC_MSG_WARN([MUSA runtime or driver library not found])
                 ])
             ])
         ])

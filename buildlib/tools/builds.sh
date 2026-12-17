@@ -494,7 +494,9 @@ build_musa() {
 		fi
 	done
 	$MAKEP -C test/gtest test "LAUNCHER=env ${preload}" \
-		UCX_HANDLE_ERRORS=bt GTEST_FILTER='test_musa_contract.*:musa_cpy/test_md.*'
+		UCX_HANDLE_ERRORS=bt GTEST_FILTER='test_musa_contract.*:musa_cpy/test_md.sys_device/*:musa_cpy/test_md.query_stream_ordered_mem_types/*'
+	$MAKEP -C test/gtest test UCX_HANDLE_ERRORS=bt \
+		GTEST_FILTER='test_musa_copy_md.*:musa_cpy/test_md.*'
 	make_clean distclean
 
 	echo "==== Build without MUSA ===="

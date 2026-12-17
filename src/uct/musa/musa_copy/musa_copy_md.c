@@ -25,7 +25,15 @@ static ucs_status_t uct_musa_copy_md_query(uct_md_h md,
                                            uct_md_attr_v2_t *md_attr)
 {
     uct_md_base_md_query(md_attr);
+    md_attr->detect_mem_types = UCS_BIT(UCS_MEMORY_TYPE_MUSA);
     return UCS_OK;
+}
+
+static ucs_status_t
+uct_musa_copy_md_mem_query(uct_md_h md, const void *address, size_t length,
+                           uct_md_mem_attr_v2_t *mem_attr)
+{
+    return uct_musa_base_mem_query(address, length, mem_attr);
 }
 
 static void uct_musa_copy_md_close(uct_md_h md)
@@ -46,14 +54,12 @@ static uct_md_ops_t uct_musa_copy_md_ops = {
                           ucs_empty_function_return_unsupported,
     .mem_dereg          = (uct_md_mem_dereg_func_t)
                           ucs_empty_function_return_unsupported,
-    .mem_query          = (uct_md_mem_query_func_t)
-                          ucs_empty_function_return_unsupported,
+    .mem_query          = uct_musa_copy_md_mem_query,
     .mkey_pack          = (uct_md_mkey_pack_func_t)
                           ucs_empty_function_return_unsupported,
     .mem_attach         = (uct_md_mem_attach_func_t)
                           ucs_empty_function_return_unsupported,
-    .detect_memory_type = (uct_md_detect_memory_type_func_t)
-                          ucs_empty_function_return_unsupported,
+    .detect_memory_type = uct_musa_base_detect_memory_type,
     .mem_elem_pack      = (uct_md_mem_elem_pack_func_t)
                           ucs_empty_function_return_unsupported,
     .mem_elem_release   = (uct_md_mem_elem_release_func_t)

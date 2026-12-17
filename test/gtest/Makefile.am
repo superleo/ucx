@@ -279,7 +279,7 @@ endif
 endif # HAVE_IB
 
 if HAVE_MUSA
-gtest_SOURCES += uct/test_musa_contract.cc
+gtest_SOURCES += uct/test_musa_contract.cc uct/test_musa_copy_md.cc
 gtest_CPPFLAGS += $(MUSA_CPPFLAGS)
 gtest_LDFLAGS += $(MUSA_LDFLAGS)
 gtest_LDADD += $(top_builddir)/src/uct/musa/libuct_musa.la $(MUSA_LIBS)

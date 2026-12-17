@@ -14,8 +14,8 @@
 #include <ucs/sys/string.h>
 #include <ucs/type/init_once.h>
 
-#include <musa_runtime_api.h>
 #include <errno.h>
+#include <string.h>
 #include <unistd.h>
 
 #define UCT_MUSA_PCI_BUS_ID_LEN          32
@@ -156,5 +156,231 @@ uct_musa_base_query_sys_dev(unsigned device, ucs_sys_device_t *sys_dev_p)
     }
 
     *sys_dev_p = sys_dev;
+    return UCS_OK;
+}
+
+ucs_status_t uct_musa_base_status(musaError_t error,
+                                  ucs_log_level_t log_level,
+                                  const char *operation)
+{
+    if (error == musaSuccess) {
+        return UCS_OK;
+    }
+
+    ucs_log(log_level, "%s failed: %s", operation,
+            musaGetErrorString(error));
+    if (error == musaErrorInvalidValue) {
+        return UCS_ERR_INVALID_PARAM;
+    }
+
+    return UCS_ERR_IO_ERROR;
+}
+
+ucs_status_t
+uct_musa_base_get_current_device(int *device_p)
+{
+    /* This is a probe: callers treat a failure as "no current device" and
+     * fall back to selecting the device explicitly (or skip the operation
+     * during cleanup), so it must not be reported as an error. The path
+     * which does propagate the failure logs it explicitly. */
+    return uct_musa_base_status(musaGetDevice(device_p), UCS_LOG_LEVEL_DEBUG,
+                                "musaGetDevice");
+}
+
+ucs_status_t uct_musa_base_set_device(int device)
+{
+    /* The data path copies on runtime-created streams, so the device must be
+     * selected with the runtime API as well. */
+    return uct_musa_base_status(musaSetDevice(device), UCS_LOG_LEVEL_ERROR,
+                                "musaSetDevice");
+}
+
+void uct_musa_base_restore_device(int device, int valid)
+{
+    if (valid && (musaSetDevice(device) != musaSuccess)) {
+        ucs_warn("failed to restore MUSA device %d", device);
+    }
+}
+
+static ucs_status_t
+uct_musa_base_query_pointer_attributes(const void *address,
+                                       uct_musa_pointer_info_t *info)
+{
+    unsigned mem_type   = 0;
+    unsigned is_managed = 0;
+    int device          = 0;
+    MUresult result;
+
+    result = muPointerGetAttribute(&mem_type, MU_POINTER_ATTRIBUTE_MEMORY_TYPE,
+                                    (MUdeviceptr)address);
+    if ((result == MUSA_ERROR_INVALID_VALUE) ||
+        ((result == MUSA_SUCCESS) && (mem_type == MU_MEMORYTYPE_HOST))) {
+        info->kind   = UCT_MUSA_POINTER_HOST;
+        info->device = -1;
+        return UCS_OK;
+    }
+
+    if (result != MUSA_SUCCESS) {
+        goto err;
+    }
+
+    result = muPointerGetAttribute(&is_managed, MU_POINTER_ATTRIBUTE_IS_MANAGED,
+                                    (MUdeviceptr)address);
+    if (result != MUSA_SUCCESS) {
+        goto err;
+    }
+
+    result = muPointerGetAttribute(&device, MU_POINTER_ATTRIBUTE_DEVICE_ORDINAL,
+                                    (MUdeviceptr)address);
+    if (result != MUSA_SUCCESS) {
+        goto err;
+    }
+
+    info->kind   = is_managed ? UCT_MUSA_POINTER_MANAGED :
+                               UCT_MUSA_POINTER_DEVICE;
+    info->device = device;
+    return UCS_OK;
+
+err:
+    ucs_error("muPointerGetAttribute(%p) failed: 0x%x", address, result);
+    return UCS_ERR_IO_ERROR;
+}
+
+ucs_status_t
+uct_musa_base_query_pointer(const void *address, size_t length,
+                            uct_musa_pointer_info_t *info)
+{
+    MUdeviceptr allocation_base;
+    size_t allocation_length;
+    MUresult result;
+    int current_device = -1;
+    int have_current_device;
+    int switched_device;
+    ucs_status_t status;
+
+    if ((address == NULL) || (length == 0) ||
+        ((uintptr_t)address > (UINTPTR_MAX - length))) {
+        return UCS_ERR_INVALID_PARAM;
+    }
+
+    memset(info, 0, sizeof(*info));
+    info->sys_dev = UCS_SYS_DEVICE_ID_UNKNOWN;
+    status = uct_musa_base_query_pointer_attributes(address, info);
+    if (status != UCS_OK) {
+        return status;
+    }
+
+    info->base_address = (void *)address;
+    info->alloc_length = length;
+    if ((info->kind == UCT_MUSA_POINTER_HOST) ||
+        (info->kind == UCT_MUSA_POINTER_MANAGED)) {
+        return UCS_OK;
+    }
+
+    have_current_device =
+            (uct_musa_base_get_current_device(&current_device) == UCS_OK);
+    switched_device = (info->device >= 0) &&
+                      uct_musa_base_need_device_switch(have_current_device,
+                                                       current_device,
+                                                       info->device);
+    if (switched_device) {
+        status = uct_musa_base_set_device(info->device);
+        if (status != UCS_OK) {
+            return status;
+        }
+    }
+
+    if ((info->device >= 0) &&
+        (uct_musa_base_get_sys_dev(info->device, &info->sys_dev) != UCS_OK)) {
+        info->sys_dev = UCS_SYS_DEVICE_ID_UNKNOWN;
+    }
+
+    allocation_base   = 0;
+    allocation_length = 0;
+    result            = muMemGetAddressRange(&allocation_base, &allocation_length,
+                                            (MUdeviceptr)address);
+    if (switched_device) {
+        uct_musa_base_restore_device(current_device, have_current_device);
+    }
+    if (result != MUSA_SUCCESS) {
+        ucs_debug("muMemGetAddressRange(%p) failed: 0x%x", address, result);
+        return UCS_ERR_IO_ERROR;
+    }
+
+    /* Metadata queries may extend past the allocation, but their starting
+     * address must belong to the allocation returned by the driver. */
+    if (!uct_musa_range_is_valid((uintptr_t)allocation_base, allocation_length,
+                                (uintptr_t)address, 1)) {
+        ucs_debug("invalid MUSA allocation range for address %p", address);
+        return UCS_ERR_INVALID_ADDR;
+    }
+
+    info->base_address = (void *)(uintptr_t)allocation_base;
+    info->alloc_length = allocation_length;
+    return UCS_OK;
+}
+
+ucs_status_t
+uct_musa_base_mem_query(const void *address, size_t length,
+                        uct_md_mem_attr_v2_t *mem_attr_p)
+{
+    uct_musa_pointer_info_t info;
+    ucs_sys_device_t sys_dev;
+    ucs_memory_type_t mem_type;
+    ucs_status_t status;
+
+    status = uct_musa_base_query_pointer(address, length, &info);
+    if (status != UCS_OK) {
+        return status;
+    }
+    if (info.kind == UCT_MUSA_POINTER_MANAGED) {
+        return UCS_ERR_UNSUPPORTED;
+    }
+    if (info.kind != UCT_MUSA_POINTER_DEVICE) {
+        return UCS_ERR_INVALID_ADDR;
+    }
+
+    mem_type = UCS_MEMORY_TYPE_MUSA;
+    sys_dev = info.sys_dev;
+    if (mem_attr_p->field_mask & UCT_MD_MEM_ATTR_V2_FIELD_MEM_TYPE) {
+        mem_attr_p->mem_type = mem_type;
+    }
+    if (mem_attr_p->field_mask & UCT_MD_MEM_ATTR_V2_FIELD_SYS_DEV) {
+        mem_attr_p->sys_dev = sys_dev;
+    }
+    if (mem_attr_p->field_mask & UCT_MD_MEM_ATTR_V2_FIELD_BASE_ADDRESS) {
+        mem_attr_p->base_address = info.base_address;
+    }
+    if (mem_attr_p->field_mask & UCT_MD_MEM_ATTR_V2_FIELD_ALLOC_LENGTH) {
+        mem_attr_p->alloc_length = info.alloc_length;
+    }
+    if (mem_attr_p->field_mask & UCT_MD_MEM_ATTR_V2_FIELD_MEM_FLAGS) {
+        mem_attr_p->mem_flags = UCS_MEM_FLAG_REGISTRABLE;
+    }
+
+    return UCS_OK;
+}
+
+ucs_status_t
+uct_musa_base_detect_memory_type(uct_md_h md, const void *address,
+                                 size_t length,
+                                 ucs_memory_type_t *mem_type_p)
+{
+    uct_musa_pointer_info_t info;
+    ucs_status_t status;
+
+    *mem_type_p = UCS_MEMORY_TYPE_HOST;
+    status = uct_musa_base_query_pointer(address, length, &info);
+    if (status != UCS_OK) {
+        return status;
+    }
+
+    if (info.kind == UCT_MUSA_POINTER_MANAGED) {
+        return UCS_ERR_UNSUPPORTED;
+    }
+
+    if (info.kind == UCT_MUSA_POINTER_DEVICE) {
+        *mem_type_p = UCS_MEMORY_TYPE_MUSA;
+    }
     return UCS_OK;
 }

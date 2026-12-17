@@ -53,6 +53,19 @@
 
 #endif
 
+#if HAVE_MUSA
+#include <musa_runtime_api.h>
+
+#define MUSA_CALL(_code) \
+    do { \
+        musaError_t merr = _code; \
+        if (merr != musaSuccess) { \
+            UCS_TEST_ABORT(#_code << " failed: " \
+                           << musaGetErrorString(merr)); \
+        } \
+    } while (0)
+#endif
+
 #if HAVE_CUDA && CUDART_VERSION >= 13000
 static cudaError_t
 mem_buffer_cuda_get_default_managed_pool(cudaMemPool_t *pool_p)
@@ -681,6 +694,11 @@ void *mem_buffer::allocate(size_t size, ucs_memory_type_t mem_type,
         }
         return ptr;
 #endif
+#if HAVE_MUSA
+    case UCS_MEMORY_TYPE_MUSA:
+        MUSA_CALL(musaMalloc(&ptr, size));
+        return ptr;
+#endif
 #if HAVE_ROCM
     case UCS_MEMORY_TYPE_ROCM:
         if (mode == alloc_mode::VMM) {
@@ -770,6 +788,11 @@ void mem_buffer::release(void *ptr, ucs_memory_type_t mem_type, alloc_mode mode)
             } else {
                 CUDA_CALL(cudaFree(ptr), ": ptr=" << ptr);
             }
+            break;
+#endif
+#if HAVE_MUSA
+        case UCS_MEMORY_TYPE_MUSA:
+            MUSA_CALL(musaFree(ptr));
             break;
 #endif
 #if HAVE_ROCM
@@ -913,6 +936,12 @@ void mem_buffer::memset(void *buffer, size_t length, int c,
         CUDA_CALL(cudaDeviceSynchronize(), "");
         break;
 #endif
+#if HAVE_MUSA
+    case UCS_MEMORY_TYPE_MUSA:
+        MUSA_CALL(musaMemset(buffer, c, length));
+        MUSA_CALL(musaDeviceSynchronize());
+        break;
+#endif
 #if HAVE_ROCM
     case UCS_MEMORY_TYPE_ROCM:
         ROCM_CALL(hipMemset(buffer, c, length));
@@ -983,6 +1012,13 @@ void mem_buffer::copy_between(void *dst, const void *src, size_t length,
         CUDA_CALL(cudaMemcpy(dst, src, length, cudaMemcpyDefault),
                   ": dst=" << dst << " src=" << src << " length=" << length);
         CUDA_CALL(cudaDeviceSynchronize(), "");
+#endif
+#if HAVE_MUSA
+    } else if (check_mem_types(dst_mem_type, src_mem_type,
+                               host_mem_types |
+                               UCS_BIT(UCS_MEMORY_TYPE_MUSA))) {
+        MUSA_CALL(musaMemcpy(dst, src, length, musaMemcpyDefault));
+        MUSA_CALL(musaDeviceSynchronize());
 #endif
 #if HAVE_ROCM
     } else if (check_mem_types(dst_mem_type, src_mem_type, rocm_mem_types)) {

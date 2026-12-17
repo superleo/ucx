@@ -18,6 +18,30 @@
 BEGIN_C_DECLS
 
 static UCS_F_ALWAYS_INLINE int
+uct_musa_range_is_valid(uintptr_t base, size_t alloc_length,
+                        uintptr_t address, size_t length)
+{
+    uintptr_t alloc_end;
+    uintptr_t address_end;
+
+    if ((alloc_length == 0) || (length == 0) || (address < base)) {
+        return 0;
+    }
+
+    if (base > (UINTPTR_MAX - alloc_length)) {
+        return 0;
+    }
+    alloc_end = base + alloc_length;
+
+    if (address > (UINTPTR_MAX - length)) {
+        return 0;
+    }
+    address_end = address + length;
+
+    return address_end <= alloc_end;
+}
+
+static UCS_F_ALWAYS_INLINE int
 uct_musa_parse_pci_bus_id(const char *pci_bus_id, ucs_sys_bus_id_t *bus_id)
 {
     unsigned domain;
