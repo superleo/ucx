@@ -9,6 +9,7 @@
 
 #include "musa_utils.h"
 
+#include <uct/base/uct_iface.h>
 #include <uct/base/uct_md.h>
 
 #include <musa.h>
@@ -74,6 +75,25 @@ uct_musa_base_need_device_switch(int have_current_device, int current_device,
 {
     return !have_current_device || (current_device != device);
 }
+
+ucs_status_t
+uct_musa_base_query_devices(uct_md_h md,
+                            uct_tl_device_resource_t **tl_devices_p,
+                            unsigned *num_tl_devices_p);
+
+ucs_status_t uct_musa_base_copy(const void *src, void *dst, size_t length,
+                                musaStream_t stream,
+                                const uct_musa_pointer_info_t *src_info,
+                                const uct_musa_pointer_info_t *dst_info);
+
+ucs_status_t
+uct_musa_base_select_device(const uct_musa_pointer_info_t *src_info,
+                            const uct_musa_pointer_info_t *dst_info,
+                            int default_device, int *device_p);
+
+ucs_status_t
+uct_musa_base_query_copy_pointer(const void *address, size_t length,
+                                 uct_musa_pointer_info_t *info);
 
 END_C_DECLS
 

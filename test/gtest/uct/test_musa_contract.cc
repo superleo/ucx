@@ -6,12 +6,18 @@
 
 #include <common/test.h>
 
+#include <ucp/core/ucp_mm.h>
 #include <ucs/sys/topo/base/topo.h>
 #include <uct/musa/base/musa_base.h>
 #include <musa_runtime_api.h>
 
 class test_musa_contract : public ucs::test {
 };
+
+UCS_TEST_F(test_musa_contract, memory_type_is_gpu)
+{
+    EXPECT_NE(0, UCP_MEM_IS_GPU(UCS_MEMORY_TYPE_MUSA));
+}
 
 UCS_TEST_F(test_musa_contract, memory_type_name_is_stable)
 {

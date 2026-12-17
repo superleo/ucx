@@ -521,3 +521,217 @@ uct_musa_base_detect_memory_type(uct_md_h md, const void *address,
     }
     return UCS_OK;
 }
+
+ucs_status_t
+uct_musa_base_query_devices(uct_md_h md,
+                            uct_tl_device_resource_t **tl_devices_p,
+                            unsigned *num_tl_devices_p)
+{
+    uct_tl_device_resource_t *devices;
+    unsigned count;
+    unsigned i;
+    ucs_status_t status;
+
+    status = uct_musa_base_get_device_count(&count);
+    if (status != UCS_OK) {
+        return status;
+    }
+
+    devices = ucs_calloc(count, sizeof(*devices), "musa tl devices");
+    if (devices == NULL) {
+        return UCS_ERR_NO_MEMORY;
+    }
+
+    for (i = 0; i < count; ++i) {
+        devices[i].type        = UCT_DEVICE_TYPE_ACC;
+        devices[i].sys_device = UCS_SYS_DEVICE_ID_UNKNOWN;
+        uct_musa_base_get_sys_dev(i, &devices[i].sys_device);
+        ucs_snprintf_zero(devices[i].name, sizeof(devices[i].name), "musa%u",
+                          i);
+    }
+
+    *tl_devices_p     = devices;
+    *num_tl_devices_p = count;
+    return UCS_OK;
+}
+
+ucs_status_t
+uct_musa_base_query_copy_pointer(const void *address, size_t length,
+                                 uct_musa_pointer_info_t *info)
+{
+    ucs_memory_info_t mem_info;
+    ucs_status_t status;
+
+    if ((address == NULL) || (length == 0)) {
+        return UCS_ERR_INVALID_PARAM;
+    }
+
+    /* Use ucs_memtype_lookup() rather than ucs_memtype_cache_lookup(), so
+     * that the interval map used when UCM events are disabled
+     * (UCX_MEMTYPE_CACHE=y, UCX_MEM_EVENTS=n) is also consulted. */
+    status = ucs_memtype_lookup(address, length, &mem_info);
+    if ((status == UCS_ERR_NO_ELEM) || (status == UCS_ERR_UNSUPPORTED)) {
+        /* A lookup miss (in either the event-driven cache or the explicit
+         * map) is usually a host buffer. Ask the driver before assuming host
+         * memory: with the hooks disabled or bypassed, or when the buffer was
+         * simply not registered in the map, a device pointer would otherwise
+         * be classified as host and copied by CPU memcpy() (cuda_copy is
+         * immune because every copy is issued as a driver copy, which only
+         * fails on a wrong pointer type). Keep the heavier
+         * musaSetDevice()/muMemGetAddressRange() queries out of this path;
+         * the driver classification sets kind and device directly. */
+        memset(info, 0, sizeof(*info));
+        info->sys_dev = UCS_SYS_DEVICE_ID_UNKNOWN;
+        status = uct_musa_base_query_pointer_attributes(address, info);
+        if (status != UCS_OK) {
+            return status;
+        }
+
+        info->base_address = (void *)address;
+        info->alloc_length = length;
+        return UCS_OK;
+    }
+
+    if (status != UCS_OK) {
+        return status;
+    }
+
+    if (mem_info.type == UCS_MEMORY_TYPE_MUSA) {
+        if (mem_info.sys_dev != UCS_SYS_DEVICE_ID_UNKNOWN) {
+            memset(info, 0, sizeof(*info));
+            info->kind         = UCT_MUSA_POINTER_DEVICE;
+            info->device       = -1;
+            info->sys_dev      = mem_info.sys_dev;
+            info->base_address = (void *)address;
+            info->alloc_length = length;
+            if (uct_musa_base_get_device_by_sys_dev(info->sys_dev,
+                                                    &info->device) == UCS_OK) {
+                return UCS_OK;
+            }
+        }
+
+        return uct_musa_base_query_pointer(address, length, info);
+    }
+
+    if (mem_info.type == UCS_MEMORY_TYPE_HOST) {
+        /* Unlike the event-driven cache, the interval map can also contain
+         * explicitly registered host memory, which must not be reported as
+         * an error. */
+        memset(info, 0, sizeof(*info));
+        info->kind         = UCT_MUSA_POINTER_HOST;
+        info->device       = -1;
+        info->sys_dev      = UCS_SYS_DEVICE_ID_UNKNOWN;
+        info->base_address = (void *)address;
+        info->alloc_length = length;
+        return UCS_OK;
+    }
+
+    if (mem_info.type != UCS_MEMORY_TYPE_UNKNOWN) {
+        return UCS_ERR_UNSUPPORTED;
+    }
+
+    return uct_musa_base_query_pointer(address, length, info);
+}
+
+ucs_status_t
+uct_musa_base_select_device(const uct_musa_pointer_info_t *src_info,
+                            const uct_musa_pointer_info_t *dst_info,
+                            int default_device, int *device_p)
+{
+    if ((src_info->kind == UCT_MUSA_POINTER_MANAGED) ||
+        (dst_info->kind == UCT_MUSA_POINTER_MANAGED)) {
+        return UCS_ERR_UNSUPPORTED;
+    }
+
+    if ((src_info->kind == UCT_MUSA_POINTER_DEVICE) &&
+        (src_info->device >= 0)) {
+        *device_p = src_info->device;
+    } else if ((src_info->kind == UCT_MUSA_POINTER_DEVICE) &&
+               (src_info->sys_dev != UCS_SYS_DEVICE_ID_UNKNOWN) &&
+               (uct_musa_base_get_device_by_sys_dev(src_info->sys_dev,
+                                                    device_p) == UCS_OK)) {
+        /* Device index was recovered from the memory cache. */
+    } else if ((dst_info->kind == UCT_MUSA_POINTER_DEVICE) &&
+               (dst_info->device >= 0)) {
+        *device_p = dst_info->device;
+    } else if ((dst_info->kind == UCT_MUSA_POINTER_DEVICE) &&
+               (dst_info->sys_dev != UCS_SYS_DEVICE_ID_UNKNOWN) &&
+               (uct_musa_base_get_device_by_sys_dev(dst_info->sys_dev,
+                                                    device_p) == UCS_OK)) {
+        /* Device index was recovered from the memory cache. */
+    } else {
+        *device_p = default_device;
+    }
+
+    return (*device_p >= 0) ? UCS_OK : UCS_ERR_NO_DEVICE;
+}
+
+static void
+uct_musa_base_copy_kind(const uct_musa_pointer_info_t *src_info,
+                        const uct_musa_pointer_info_t *dst_info,
+                        enum musaMemcpyKind *kind_p)
+{
+    if ((src_info->kind == UCT_MUSA_POINTER_HOST) &&
+        (dst_info->kind == UCT_MUSA_POINTER_DEVICE)) {
+        *kind_p = musaMemcpyHostToDevice;
+    } else if ((src_info->kind == UCT_MUSA_POINTER_DEVICE) &&
+               (dst_info->kind == UCT_MUSA_POINTER_HOST)) {
+        *kind_p = musaMemcpyDeviceToHost;
+    } else {
+        *kind_p = musaMemcpyDeviceToDevice;
+    }
+}
+
+static ucs_status_t
+uct_musa_base_memcpy(void *dst, const void *src, size_t length,
+                     enum musaMemcpyKind kind, musaStream_t stream)
+{
+    ucs_status_t status;
+
+    status = uct_musa_base_status(musaMemcpyAsync(dst, src, length, kind,
+                                                  stream),
+                                  UCS_LOG_LEVEL_ERROR, "musaMemcpyAsync");
+    if (status != UCS_OK) {
+        return status;
+    }
+
+    return uct_musa_base_status(musaStreamSynchronize(stream),
+                                UCS_LOG_LEVEL_ERROR, "musaStreamSynchronize");
+}
+
+static ucs_status_t
+uct_musa_base_copy_with_info(const void *src, void *dst, size_t length,
+                             const uct_musa_pointer_info_t *src_info,
+                             const uct_musa_pointer_info_t *dst_info,
+                             ucs_status_t (*copy_func)(void *, const void *,
+                                                       size_t,
+                                                       enum musaMemcpyKind,
+                                                       musaStream_t),
+                             musaStream_t stream)
+{
+    enum musaMemcpyKind kind;
+
+    if ((src_info->kind == UCT_MUSA_POINTER_HOST) &&
+        (dst_info->kind == UCT_MUSA_POINTER_HOST)) {
+        memcpy(dst, src, length);
+        return UCS_OK;
+    }
+
+    /* The caller has made the stream's device current. */
+    uct_musa_base_copy_kind(src_info, dst_info, &kind);
+    return copy_func((void*)dst, src, length, kind, stream);
+}
+
+ucs_status_t uct_musa_base_copy(const void *src, void *dst, size_t length,
+                                musaStream_t stream,
+                                const uct_musa_pointer_info_t *src_info,
+                                const uct_musa_pointer_info_t *dst_info)
+{
+    if (length == 0) {
+        return UCS_OK;
+    }
+
+    return uct_musa_base_copy_with_info(src, dst, length, src_info,
+                                        dst_info, uct_musa_base_memcpy,
+                                        stream);
+}

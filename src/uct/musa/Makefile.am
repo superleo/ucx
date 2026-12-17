@@ -16,12 +16,20 @@ libuct_musa_la_LIBADD   = $(top_builddir)/src/ucs/libucs.la \
 
 noinst_HEADERS = \
 	base/musa_utils.h \
-	base/musa_base.h \
-	musa_copy/musa_copy_md.h
+	base/musa_base.h
 
 libuct_musa_la_SOURCES = \
-	base/musa_base.c \
-	musa_copy/musa_copy_md.c
+	base/musa_base.c
+
+noinst_HEADERS += \
+	musa_copy/musa_copy_md.h \
+	musa_copy/musa_copy_iface.h \
+	musa_copy/musa_copy_ep.h
+
+libuct_musa_la_SOURCES += \
+	musa_copy/musa_copy_md.c \
+	musa_copy/musa_copy_iface.c \
+	musa_copy/musa_copy_ep.c
 
 PKG_CONFIG_NAME=musa
 

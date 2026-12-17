@@ -55,6 +55,7 @@
 
 #if HAVE_MUSA
 #include <musa_runtime_api.h>
+#include <uct/musa/base/musa_base.h>
 
 #define MUSA_CALL(_code) \
     do { \
@@ -194,6 +195,16 @@ bool mem_buffer::is_cuda_supported()
 #endif
 }
 
+bool mem_buffer::is_musa_supported()
+{
+#if HAVE_MUSA
+    unsigned count;
+    return uct_musa_base_get_device_count(&count) == UCS_OK;
+#else
+    return false;
+#endif
+}
+
 bool mem_buffer::is_rocm_supported()
 {
 #if HAVE_ROCM
@@ -216,7 +227,8 @@ bool mem_buffer::is_ze_supported()
 
 bool mem_buffer::is_gpu_supported()
 {
-    return is_cuda_supported() || is_rocm_supported() || is_ze_supported();
+    return is_cuda_supported() || is_musa_supported() ||
+           is_rocm_supported() || is_ze_supported();
 }
 
 bool mem_buffer::is_rocm_managed_supported()
@@ -302,6 +314,9 @@ const std::vector<ucs_memory_type_t>&  mem_buffer::supported_mem_types()
             vec.push_back(UCS_MEMORY_TYPE_CUDA);
             vec.push_back(UCS_MEMORY_TYPE_CUDA_MANAGED);
         }
+        if (is_musa_supported()) {
+            vec.push_back(UCS_MEMORY_TYPE_MUSA);
+        }
         if (is_rocm_supported()) {
             vec.push_back(UCS_MEMORY_TYPE_ROCM);
         }
@@ -351,6 +366,13 @@ void mem_buffer::set_device_context()
     }
 #endif
 
+#if HAVE_MUSA && !HAVE_CUDA
+    if (is_musa_supported()) {
+        m_default_device = 0;
+        MUSA_CALL(musaSetDevice(0));
+    }
+#endif
+
 #if HAVE_ZE
     is_ze_supported();
 #endif
@@ -366,6 +388,10 @@ int mem_buffer::get_device_count()
         return -1;
     }
     return num_gpus;
+#elif HAVE_MUSA
+    unsigned count;
+    return (uct_musa_base_get_device_count(&count) == UCS_OK) ?
+           static_cast<int>(count) : -1;
 #else
     return -1;
 #endif
@@ -377,6 +403,10 @@ int mem_buffer::get_device()
     int device = -1;
     CUDA_CALL(cudaGetDevice(&device), "");
     return device;
+#elif HAVE_MUSA
+    int device = -1;
+    MUSA_CALL(musaGetDevice(&device));
+    return device;
 #else
     return -1;
 #endif
@@ -386,6 +416,8 @@ void mem_buffer::set_device(int device)
 {
 #if HAVE_CUDA
     CUDA_CALL(cudaSetDevice(device), ": device=" << device);
+#elif HAVE_MUSA
+    MUSA_CALL(musaSetDevice(device));
 #else
     (void)device;
 #endif
@@ -410,6 +442,24 @@ void mem_buffer::check_and_restore_device_context()
         ADD_FAILURE() << "cudaSetDevice(" << m_default_device
                       << ") failed: " << cudaGetErrorString(cerr)
                       << ", later tests run on CUDA device " << device;
+    }
+#elif HAVE_MUSA
+    musaError_t merr;
+    int device;
+
+    if ((m_default_device < 0) || (musaGetDevice(&device) != musaSuccess) ||
+        (device == m_default_device)) {
+        return;
+    }
+
+    ADD_FAILURE() << "test left MUSA device " << device
+                  << " as the current device";
+
+    merr = musaSetDevice(m_default_device);
+    if (merr != musaSuccess) {
+        ADD_FAILURE() << "musaSetDevice(" << m_default_device
+                      << ") failed: " << musaGetErrorString(merr)
+                      << ", later tests run on MUSA device " << device;
     }
 #endif
 }
@@ -1113,6 +1163,12 @@ std::string mem_buffer::mem_type_name(ucs_memory_type_t mem_type)
 
 bool mem_buffer::is_async_supported(ucs_memory_type_t mem_type)
 {
+#if HAVE_MUSA && HAVE_MUSA_MEM_POOL_ALLOC
+    if (is_musa_supported() && (mem_type == UCS_MEMORY_TYPE_MUSA)) {
+        return true;
+    }
+#endif
+
 #if CUDART_VERSION >= 11020
     if (!is_mem_type_supported(UCS_MEMORY_TYPE_CUDA)) {
         return false;
@@ -1203,6 +1259,13 @@ scoped_cuda_device::~scoped_cuda_device()
     if (cerr != cudaSuccess) {
         ADD_FAILURE() << "cudaSetDevice(" << m_saved_device
                       << ") failed: " << cudaGetErrorString(cerr);
+    }
+#elif HAVE_MUSA
+    /* Must not throw, so report a failure instead of using MUSA_CALL */
+    musaError_t merr = musaSetDevice(m_saved_device);
+    if (merr != musaSuccess) {
+        ADD_FAILURE() << "musaSetDevice(" << m_saved_device
+                      << ") failed: " << musaGetErrorString(merr);
     }
 #endif
 }

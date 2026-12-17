@@ -39,6 +39,17 @@ musaError_t musaGetDeviceCount(int *count)
     return musaSuccess;
 }
 
+musaError_t musaGetDevice(int *device)
+{
+    *device = 0;
+    return musaSuccess;
+}
+
+musaError_t musaSetDevice(int device)
+{
+    return (device == 0) ? musaSuccess : musaErrorInvalidDevice;
+}
+
 musaError_t musaDeviceGetPCIBusId(char *id, int length, int device)
 {
     static const char bdf[] = "0000:3b:00.2";
